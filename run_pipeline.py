@@ -1035,7 +1035,7 @@ def _is_concept_absent(concept: str, parsed: dict) -> bool:
     sentinel_keys = [
         "_no_constraint_stated",
         "_no_right_stated",
-        "_no_purpose_stated",
+        "_no_purpose_stated", 
         "_no_transfer_stated",
         "_no_retention_stated",
         "_no_withdrawal_stated",
@@ -1165,6 +1165,11 @@ def stage_extract(
     article_filter:   Optional[re.Pattern],
     use_concept_tags: bool = True,
     second_hop:       bool = False,
+    retrieval_method: str = "bm25",
+    bm25_weight:      float = 0.5,
+    semantic_model:   str = "intfloat/multilingual-e5-base",
+    rerank_candidates: int = 5,
+    rrf_k:             int = 5,
 ) -> dict[str, list[dict]]:
     """
     Pass 1: for every (law, article, concept) triple that passes the filters,
@@ -1188,6 +1193,7 @@ def stage_extract(
     log.info("=" * 60)
     log.info(f"  Concept-tag filter : {'ON' if use_concept_tags else 'OFF'}")
     log.info(f"  Second-hop refs    : {'ON' if second_hop else 'OFF'}")
+    log.info(f"  Retrieval method   : {retrieval_method} (BM25 weight={bm25_weight:.2f})")
     _load_known_refs(db_path)
     if article_filter:
         log.info(f"  Article filter     : {article_filter.pattern}")
@@ -1211,7 +1217,7 @@ def stage_extract(
         log.info(f"  Laws in ChunkStore : {available_laws}")
 
         for law in available_laws:
-            if law not in embedder_paths:
+            if law not in embedder_paths and retrieval_method != "semantic":
                 log.warning(
                     f"  No embedder found for {law} — skipping. "
                     f"Run --stage ingest first."
@@ -1235,8 +1241,17 @@ def stage_extract(
                 f"({skipped} skipped by filter)"
             )
 
-            retriever   = Retriever(db_path, {law: embedder_paths[law]},
-                                    second_hop=second_hop)
+            paths = {law: embedder_paths[law]} if law in embedder_paths else {}
+            retriever = Retriever(
+                db_path,
+                paths,
+                second_hop=second_hop,
+                bm25_weight=bm25_weight,
+                retrieval_method=retrieval_method,
+                semantic_model_name=semantic_model,
+                rerank_candidates=rerank_candidates,
+                rrf_k=rrf_k,
+            )
             law_results = []
 
             for art in to_process:
@@ -1718,11 +1733,18 @@ def _discover_embedder_paths(db_path: Path, data_dir: Path) -> dict[str, Path]:
     try:
         with ChunkStore(db_path) as store:
             for law in store.laws():
-                p = data_dir / f"chunks_{law}_embedder.pkl"
-                if p.exists():
-                    paths[law] = p
+                candidates = (
+                    data_dir / f"chunks_{law}_embedder.pkl",
+                    data_dir / "bm25" / f"chunks_{law}_embedder.pkl",
+                )
+                found = next((path for path in candidates if path.exists()), None)
+                if found is not None:
+                    paths[law] = found
                 else:
-                    log.warning(f"Embedder pickle missing for {law}: {p}")
+                    log.warning(
+                        f"Embedder pickle missing for {law}: "
+                        + " or ".join(str(path) for path in candidates)
+                    )
     except Exception as exc:
         log.error(f"Could not open ChunkStore at {db_path}: {exc}")
     return paths
@@ -1834,6 +1856,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"RAG chunks per concept per article (default: {DEFAULT_TOP_K})",
     )
     ex.add_argument(
+        "--retrieval-method",
+        choices=["bm25", "semantic", "hybrid", "hybrid_rrf", "cross_encoder", "hybrid_cross_encoder"],
+        default="bm25",
+        help="Ranking strategy used to select RAG chunks (default: bm25)",
+    )
+    ex.add_argument(
+        "--bm25-weight", type=float, default=0.5,
+        help="BM25 contribution in weighted hybrid methods (0..1)",
+    )
+    ex.add_argument(
+        "--semantic-model", default="intfloat/multilingual-e5-base",
+        help="Sentence Transformers model for semantic and hybrid methods",
+    )
+    ex.add_argument(
+        "--rerank-candidates", type=int, default=10,
+        help="Candidate pool for cross-encoder reranking",
+    )
+    ex.add_argument(
+        "--rrf-k", type=int, default=10,
+        help="Rank constant for hybrid_rrf fusion",
+    )
+    ex.add_argument(
         "--max-retries", type=int, default=DEFAULT_RETRIES,
         help=(
             f"Pass-2 assembler retry attempts (default: {DEFAULT_RETRIES}). "
@@ -1925,10 +1969,11 @@ def main() -> None:
     if args.stage in ("extract", "all"):
         if not embedder_paths:
             embedder_paths = _discover_embedder_paths(db_path, data_dir)
-        if not embedder_paths:
+        if not embedder_paths and args.retrieval_method != "semantic":
             log.error(
                 "No embedder pickle files found. "
-                "Run --stage ingest first or provide --input."
+                "Run --stage ingest first or provide --input, unless using "
+                "--retrieval-method semantic."
             )
             sys.exit(1)
 
@@ -1944,6 +1989,11 @@ def main() -> None:
             article_filter   = article_filter,
             use_concept_tags = not args.no_concept_tags,
             second_hop       = args.second_hop,
+            retrieval_method = args.retrieval_method,
+            bm25_weight      = args.bm25_weight,
+            semantic_model   = args.semantic_model,
+            rerank_candidates = args.rerank_candidates,
+            rrf_k             = args.rrf_k,
         )
 
         _save_pass1(extraction_results, repo_path)

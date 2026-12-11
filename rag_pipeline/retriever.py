@@ -38,6 +38,7 @@ Why BM25 fixes the TF-IDF Actor / Constraint zero-score bug (ISSUE-1):
 
 import logging
 import pickle
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -131,6 +132,10 @@ class Retriever:
         embedder_paths: dict[str, "Path | str"],
         second_hop: bool = False,
         bm25_weight: float = 0.5,
+        retrieval_method: str = "bm25",
+        semantic_model_name: str = "intfloat/multilingual-e5-base",
+        rerank_candidates: int = 10,
+        rrf_k: int = 10,
     ) -> None:
         # Accept either an open ChunkStore or a db path (original interface)
         if isinstance(store_or_path, ChunkStore):
@@ -148,6 +153,14 @@ class Retriever:
         self._embedder_cache: dict[str, BM25Embedder] = {}
         self._second_hop = second_hop
         self._bm25_weight = self._validate_weight(bm25_weight)
+        self._retrieval_method = self._validate_method(retrieval_method)
+        self._semantic_model_name = semantic_model_name
+        self._semantic_embedder: SentenceTransformerEmbedder | None = None
+        self._semantic_vectors: dict[str, list[float]] = {}
+        self._cross_encoder = None
+        self._rerank_candidates = max(1, int(rerank_candidates))
+        self._rrf_k = max(1, int(rrf_k))
+        self._law_chunks_cache: dict[str, list[dict]] = {}
 
     @staticmethod
     def _validate_weight(value: float) -> float:
@@ -158,6 +171,20 @@ class Retriever:
         if value > 1.0:
             return 1.0
         return value
+
+    @staticmethod
+    def _validate_method(value: str) -> str:
+        allowed = {
+            "bm25", "semantic", "hybrid", "hybrid_rrf",
+            "cross_encoder", "hybrid_cross_encoder",
+        }
+        method = value.strip().lower()
+        if method not in allowed:
+            raise ValueError(
+                f"Unknown retrieval method {value!r}; choose from "
+                f"{', '.join(sorted(allowed))}"
+            )
+        return method
 
     def close(self) -> None:
         """
@@ -281,17 +308,44 @@ class Retriever:
         """
         tag_filter = [concept] if use_concept_tags else None
 
-        # When article_ref is empty/None, go straight to law-wide search
+        # When article_ref is empty/None, go straight to law-wide search.
         if not article_ref:
-            log.debug(f"[retrieve] No article_ref — law-wide search for {concept}@{law}")
             return self._store.get_chunks(law=law, concept_tags=tag_filter)
 
-        # Primary: article-scoped, concept-filtered
-        chunks = self._store.get_chunks(
-            law=law,
-            article_ref=article_ref,
-            concept_tags=tag_filter,
-        )
+        # PIPEDA's principle heading and its numbered clauses are separate
+        # chunks; benchmark and extraction must rank the same principle scope.
+        match = re.match(r"\s*(\d+(?:\.\d+)*)", article_ref) if law == "PIPEDA" else None
+        if match:
+            principle = match.group(1)
+            if law not in self._law_chunks_cache:
+                self._law_chunks_cache[law] = self._store.get_chunks(law=law)
+            all_chunks = self._law_chunks_cache[law]
+            chunks = []
+            for chunk in all_chunks:
+                reference = re.match(
+                    r"\s*(\d+(?:\.\d+)*(?:\([a-z]\))?)",
+                    chunk["article_ref"],
+                    re.I,
+                )
+                if reference and (
+                    reference.group(1) == principle
+                    or reference.group(1).startswith(principle + ".")
+                    or reference.group(1).startswith(principle + "(")
+                ):
+                    chunks.append(chunk)
+            if tag_filter:
+                tagged_chunks = [
+                    chunk for chunk in chunks
+                    if any(tag in chunk["concept_tags"] for tag in tag_filter)
+                ]
+                if tagged_chunks:
+                    chunks = tagged_chunks
+        else:
+            chunks = self._store.get_chunks(
+                law=law,
+                article_ref=article_ref,
+                concept_tags=tag_filter,
+            )
 
         # Fallback 1: drop concept-tag filter, keep article scope
         if not chunks and use_concept_tags:
@@ -322,84 +376,99 @@ class Retriever:
         top_k: int,
         bm25_weight: float = 0.5,
     ) -> str:
-        """
-        Embed the query with BM25, optionally add semantic re-ranking, and return
-        the concatenated texts of the top-k results.
-        """
+        """Rank candidates with the configured method and format top-k text."""
         expansion = _CONCEPT_QUERY_EXPANSION.get(concept, concept)
         query_text = f"{concept} {article_ref} {expansion}"
-
-        # Get the fitted BM25Embedder for this law
-        embedder = self._load_embedder(law)
-
-        if embedder is None:
-            # No embedder available — return first top_k chunks in DB order
-            log.warning(
-                f"[retrieve] No embedder for {law} — returning top-{top_k} by DB order"
-            )
-            texts = [c["text"] for c in candidates_raw[:top_k]]
-            return "\n\n".join(texts)
-
-        # Embed query
-        try:
-            query_vec = embedder.embed(query_text)
-        except Exception as exc:
-            log.warning(f"[retrieve] embed() failed for {law}: {exc} — using DB order")
-            texts = [c["text"] for c in candidates_raw[:top_k]]
-            return "\n\n".join(texts)
-
-        # Build (chunk_id, vector) pairs; skip chunks with NULL vectors
-        candidates_for_ranking = [
-            (c["id"], c["vector"])
-            for c in candidates_raw
-            if c.get("vector") is not None
-        ]
-
-        if not candidates_for_ranking:
-            # All chunks have NULL vectors (e.g. ingest ran without BM25)
-            log.debug(
-                f"[retrieve] All candidates have NULL vectors for "
-                f"{law}/{article_ref}/{concept} — using DB order"
-            )
-            texts = [c["text"] for c in candidates_raw[:top_k]]
-            return "\n\n".join(texts)
-
-        bm25_ranked = rank_by_similarity(query_vec, candidates_for_ranking, top_k=None)
-        dense_ranked: list[tuple[str, float]] = []
-
-        try:
-            dense_ranked = self._semantic_rank(query_text, candidates_raw)
-        except Exception as exc:
-            log.debug(f"[retrieve] semantic rerank unavailable for {law}: {exc}")
-
-        if dense_ranked:
-            ranked = hybrid_rank_by_similarity(
-                bm25_ranked,
-                dense_ranked,
-                top_k=top_k,
-                bm25_weight=bm25_weight,
-            )
-            log.debug(
-                f"[retrieve] {law}/{article_ref}/{concept}: "
-                f"hybrid rank across {len(candidates_for_ranking)} candidates "
-                f"(best score={ranked[0][1]:.3f})"
-            )
-        else:
-            ranked = bm25_ranked[:top_k]
-            log.debug(
-                f"[retrieve] {law}/{article_ref}/{concept}: "
-                f"BM25 only across {len(candidates_for_ranking)} candidates "
-                f"(best score={ranked[0][1]:.3f})"
-            )
-
-        # Build lookup and assemble output
-        text_lookup = {c["id"]: c["text"] for c in candidates_raw}
-        texts = [
+        ranked = self._rank_candidates(
+            law, query_text, candidates_raw, top_k, bm25_weight
+        )
+        text_lookup = {chunk["id"]: chunk["text"] for chunk in candidates_raw}
+        return "\n\n".join(
             text_lookup[chunk_id]
             for chunk_id, _ in ranked
             if chunk_id in text_lookup
-        ]
-        return "\n\n".join(texts)
+        )
+
+    def _rank_candidates(
+        self,
+        law: str,
+        query_text: str,
+        candidates: list[dict],
+        top_k: int,
+        bm25_weight: float,
+    ) -> list[tuple[str, float]]:
+        method = self._retrieval_method
+        needs_bm25 = method in {
+            "bm25", "hybrid", "hybrid_rrf", "cross_encoder", "hybrid_cross_encoder"
+        }
+        needs_semantic = method in {
+            "semantic", "hybrid", "hybrid_rrf", "hybrid_cross_encoder"
+        }
+        bm25_ranked: list[tuple[str, float]] = []
+        semantic_ranked: list[tuple[str, float]] = []
+
+        if needs_bm25:
+            embedder = self._load_embedder(law)
+            if embedder is None:
+                raise FileNotFoundError(f"BM25 embedder is unavailable for {law}")
+            vectors = [
+                (chunk["id"], chunk["vector"])
+                for chunk in candidates
+                if chunk.get("vector") is not None
+            ]
+            if not vectors:
+                raise ValueError(f"No stored BM25 vectors for {law} candidates")
+            bm25_ranked = rank_by_similarity(
+                embedder.embed(query_text), vectors, top_k=None
+            )
+
+        if needs_semantic:
+            semantic_ranked = self._semantic_rank(query_text, candidates)
+            if not semantic_ranked:
+                raise RuntimeError("Semantic ranking returned no candidate scores")
+
+        if method == "bm25":
+            return bm25_ranked[:top_k]
+        if method == "semantic":
+            return semantic_ranked[:top_k]
+        if method in {"hybrid", "hybrid_rrf"}:
+            return hybrid_rank_by_similarity(
+                bm25_ranked,
+                semantic_ranked,
+                top_k=top_k,
+                bm25_weight=bm25_weight,
+                method="rrf" if method == "hybrid_rrf" else "weighted_sum",
+                rrf_k=self._rrf_k,
+            )
+
+        if method == "hybrid_cross_encoder":
+            candidate_ranking = hybrid_rank_by_similarity(
+                bm25_ranked,
+                semantic_ranked,
+                top_k=self._rerank_candidates,
+                bm25_weight=bm25_weight,
+            )
+        else:
+            candidate_ranking = bm25_ranked[:self._rerank_candidates]
+
+        chunk_by_id = {chunk["id"]: chunk for chunk in candidates}
+        rerank_chunks = [chunk_by_id[chunk_id] for chunk_id, _ in candidate_ranking]
+        if not rerank_chunks:
+            return []
+        if self._cross_encoder is None:
+            from sentence_transformers import CrossEncoder
+            self._cross_encoder = CrossEncoder(
+                "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+            )
+        scores = self._cross_encoder.predict(
+            [(query_text, chunk["text"]) for chunk in rerank_chunks],
+            show_progress_bar=False,
+        )
+        ranked = sorted(
+            ((chunk["id"], float(score)) for chunk, score in zip(rerank_chunks, scores)),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return ranked[:top_k]
 
     def _semantic_rank(
         self,
@@ -408,25 +477,35 @@ class Retriever:
         top_k: int | None = None,
     ) -> list[tuple[str, float]]:
         """Compute dense semantic cosine scores for candidate chunks."""
-        scored_candidates = [
-            (c["id"], c["text"]) for c in candidates_raw if c.get("text")
-        ]
+        scored_candidates = [c for c in candidates_raw if c.get("text")]
         if not scored_candidates:
             return []
-        try:
-            model = SentenceTransformerEmbedder()
-            query_vec = model.embed(query_text)
-            texts = [text for _, text in scored_candidates]
-            doc_vecs = model.embed_batch(texts)
-            scored = [
-                (chunk_id, cosine_similarity(query_vec, vec))
-                for (chunk_id, _), vec in zip(scored_candidates, doc_vecs)
-            ]
-            scored.sort(key=lambda x: x[1], reverse=True)
-            return scored[:top_k] if top_k is not None else scored
-        except Exception as exc:
-            log.debug(f"[retrieve] semantic rank failed: {exc}")
-            return []
+        if self._semantic_embedder is None:
+            self._semantic_embedder = SentenceTransformerEmbedder(
+                self._semantic_model_name
+            )
+        missing = [
+            chunk for chunk in scored_candidates
+            if chunk["id"] not in self._semantic_vectors
+        ]
+        if missing:
+            vectors = self._semantic_embedder.embed_batch(
+                [chunk["text"] for chunk in missing]
+            )
+            self._semantic_vectors.update(
+                (chunk["id"], vector)
+                for chunk, vector in zip(missing, vectors)
+            )
+        query_vec = self._semantic_embedder.embed(query_text)
+        scored = [
+            (
+                chunk["id"],
+                cosine_similarity(query_vec, self._semantic_vectors[chunk["id"]]),
+            )
+            for chunk in scored_candidates
+        ]
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:top_k] if top_k is not None else scored
 
     # ── Embedder loading ──────────────────────────────────────────────────────
 
@@ -495,44 +574,16 @@ class Retriever:
 
         expansion = _CONCEPT_QUERY_EXPANSION.get(concept, concept)
         query_text = f"{concept} {article_ref} {expansion}"
-        embedder = self._load_embedder(law)
-
-        scored: list[tuple[dict, float]] = []
-
-        if embedder is not None:
-            try:
-                query_vec = embedder.embed(query_text)
-                ranking_input = [
-                    (c["id"], c["vector"])
-                    for c in candidates_raw
-                    if c.get("vector") is not None
-                ]
-                if ranking_input:
-                    bm25_ranked = rank_by_similarity(query_vec, ranking_input, top_k=None)
-                    bm25_scores = {chunk_id: score for chunk_id, score in bm25_ranked}
-                    dense_ranked = self._semantic_rank(query_text, candidates_raw)
-                    dense_scores = {chunk_id: score for chunk_id, score in dense_ranked}
-                    if dense_ranked:
-                        fused = hybrid_rank_by_similarity(
-                            bm25_ranked,
-                            dense_ranked,
-                            top_k=top_k,
-                            bm25_weight=active_bm25_weight,
-                        )
-                        ranked_ids = {chunk_id: score for chunk_id, score in fused}
-                    else:
-                        ranked_ids = {chunk_id: score for chunk_id, score in bm25_ranked[:top_k]}
-                    scored = [
-                        (c, ranked_ids[c["id"]])
-                        for c in candidates_raw
-                        if c["id"] in ranked_ids
-                    ]
-                    scored.sort(key=lambda x: x[1], reverse=True)
-            except Exception as exc:
-                log.warning(f"[retrieve_chunks] embed() failed: {exc} — using DB order")
-
-        if not scored:
-            scored = [(c, -1.0) for c in candidates_raw[:top_k]]
+        ranked = self._rank_candidates(
+            law, query_text, candidates_raw, top_k, active_bm25_weight
+        )
+        scores = dict(ranked)
+        scored = [
+            (chunk, scores[chunk["id"]])
+            for chunk in candidates_raw
+            if chunk["id"] in scores
+        ]
+        scored.sort(key=lambda item: item[1], reverse=True)
 
         return [
             RetrievedChunk(
